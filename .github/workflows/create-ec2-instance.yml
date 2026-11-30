@@ -199,7 +199,7 @@ jobs:
             --arg id "$REQUEST_ID" \
             --arg url "$RUN_URL" \
             --arg inst "$ID" \
-            '{identifier:$id,properties:{status:"Succeeded",githubRun:$url,errorSummary:"",errorCategory:"",failedStep:"",technicalDetail:""},relations:{instance:$inst}}')
+            '{identifier:$id,properties:{status:"Succeeded",githubRun:$url},relations:{instance:$inst}}')
           port_request_upsert "$BODY" || portlog WARN "Could not mark request Succeeded in Port"
           NODE_BODY=$(jq -n \
             --arg instanceId "$ID" \
