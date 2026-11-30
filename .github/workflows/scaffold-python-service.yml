@@ -1,0 +1,290 @@
+# Scaffold a Python API service from the approved boilerplate.
+# Dispatched by the Port workflow `scaffold_python_service` (node: scaffold).
+# Boilerplate repo: aaronreg/python-api-boilerplate (tagged vX.Y.Z, cookiecutter template).
+# Reports progress, output and result to the Port workflow node run.
+name: Scaffold Python Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_name:     { description: 'Service name (becomes the repository name)', required: true, type: string }
+      team:             { description: 'Owning team (Port team identifier)', required: true, type: string }
+      python_version:   { description: 'Python version', required: true, type: string }
+      template_version: { description: 'Boilerplate version, e.g. 1.0.0', required: true, type: string }
+      requester:        { description: 'Requester email', required: true, type: string }
+      node_run_id:      { description: 'Port workflow node run id', required: true, type: string }
+
+permissions:
+  contents: read
+
+jobs:
+  scaffold:
+    runs-on: ubuntu-latest
+    env:
+      PORT_API_BASE: ${{ vars.PORT_API_BASE || 'https://api.port.io' }}
+      ORG_NAME: aaronreg
+      TEMPLATE_REPO: aaronreg/python-api-boilerplate
+      TEMPLATE_NAME: python-api-boilerplate
+      SERVICE_NAME: ${{ inputs.service_name }}
+      TEAM: ${{ inputs.team }}
+      PYTHON_VERSION: ${{ inputs.python_version }}
+      TEMPLATE_VERSION: ${{ inputs.template_version }}
+      REQUESTER: ${{ inputs.requester }}
+      NODE_RUN_ID: ${{ inputs.node_run_id }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          echo "STAGE=validate inputs" >> "$GITHUB_ENV"
+          [[ "$SERVICE_NAME" =~ ^[a-z][a-z0-9-]{2,30}$ ]]            || { echo "::error::Invalid service name"; exit 1; }
+          [[ "$PYTHON_VERSION" =~ ^3\.(10|11|12)$ ]]                  || { echo "::error::Python version not permitted"; exit 1; }
+          [[ "$TEMPLATE_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]     || { echo "::error::Invalid template version"; exit 1; }
+          [[ "$REQUESTER" =~ ^[A-Za-z0-9_.@+-]+$ ]]                   || { echo "::error::Invalid requester"; exit 1; }
+          [ "${#TEAM}" -ge 1 ] && [ "${#TEAM}" -le 64 ]               || { echo "::error::Invalid team"; exit 1; }
+          printf '%s' "$TEAM" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_ -]*$' || { echo "::error::Invalid team"; exit 1; }
+
+      - name: Get Port token and helpers
+        id: port
+        env:
+          PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PORT_CLIENT_ID}" ] || [ -z "${PORT_CLIENT_SECRET}" ]; then
+            echo "::error::PORT_CLIENT_ID / PORT_CLIENT_SECRET are empty"
+            exit 1
+          fi
+          AUTH_BODY=$(jq -n --arg i "$PORT_CLIENT_ID" --arg s "$PORT_CLIENT_SECRET" '{clientId:$i,clientSecret:$s}')
+          AUTH_HTTP=$(curl -sS -o /tmp/port-auth.json -w '%{http_code}' -X POST \
+            "${PORT_API_BASE}/v1/auth/access_token" \
+            -H 'Content-Type: application/json' -d "$AUTH_BODY")
+          [ "$AUTH_HTTP" = "200" ] || { echo "::error::Port auth HTTP $AUTH_HTTP"; cat /tmp/port-auth.json; exit 1; }
+          TOKEN=$(jq -er '.accessToken' /tmp/port-auth.json)
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          cat > /tmp/portlog.sh <<'EOF'
+          portlog() {
+            curl -sf -X POST "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+              -H "Authorization: Bearer ${PORT_TOKEN}" -H 'Content-Type: application/json' \
+              -d "$(jq -n --arg l "$1" --arg m "$2" '{logs:[{level:$l,message:$m}]}')" >/dev/null || true
+          }
+          EOF
+
+      - name: Generate project from the approved boilerplate
+        id: generate
+        env:
+          GH_TOKEN: ${{ secrets.ORG_ADMIN_TOKEN }}
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=generate project from boilerplate" >> "$GITHUB_ENV"
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+
+          TAG="v${TEMPLATE_VERSION#v}"
+          portlog INFO "Generating ${SERVICE_NAME} from ${TEMPLATE_NAME} ${TAG} (Python ${PYTHON_VERSION})"
+
+          gh repo clone "$TEMPLATE_REPO" /tmp/template -- --branch "$TAG" --depth 1 --quiet
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet cookiecutter==2.6.0
+          /tmp/venv/bin/cookiecutter /tmp/template --no-input -o /tmp/out \
+            service_name="$SERVICE_NAME" team="$TEAM" github_org="$ORG_NAME" \
+            python_version="$PYTHON_VERSION" template_version="${TEMPLATE_VERSION#v}"
+
+          echo "dir=/tmp/out/${SERVICE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Check standard project structure
+        id: structure
+        env:
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=check standard project structure" >> "$GITHUB_ENV"
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+          cd "${{ steps.generate.outputs.dir }}"
+
+          has_file() { [ -f "$1" ] && echo true || echo false; }
+          README=$(has_file README.md)
+          GITIGNORE=$(has_file .gitignore)
+          PRTEMPLATE=$(has_file .github/pull_request_template.md)
+          CODEOWNERS=false
+          if [ -f CODEOWNERS ] || [ -f .github/CODEOWNERS ]; then CODEOWNERS=true; fi
+          CIWF=$(has_file .github/workflows/ci.yml)
+          DOCKERFILE=$(has_file Dockerfile)
+          TESTS=false
+          if ls tests/test_*.py >/dev/null 2>&1; then TESTS=true; fi
+
+          for pair in "README.md:$README" ".gitignore:$GITIGNORE" "pull_request_template.md:$PRTEMPLATE" \
+                      "CODEOWNERS:$CODEOWNERS" "ci.yml:$CIWF" "Dockerfile:$DOCKERFILE" "tests:$TESTS"; do
+            if [ "${pair##*:}" != "true" ]; then
+              echo "::error::Boilerplate output is missing a required item: ${pair%%:*}"
+              exit 1
+            fi
+          done
+
+          {
+            echo "has_readme=$README"
+            echo "has_gitignore=$GITIGNORE"
+            echo "has_pr_template=$PRTEMPLATE"
+            echo "has_codeowners=$CODEOWNERS"
+          } >> "$GITHUB_OUTPUT"
+          portlog INFO "Standard structure verified: README, .gitignore, CODEOWNERS, PR template, CI workflow, Dockerfile, tests"
+
+      - name: Scan generated project for secrets
+        env:
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=secret scan" >> "$GITHUB_ENV"
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+
+          GITLEAKS_VERSION=8.18.4
+          curl -sSL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          if /tmp/gitleaks detect --no-git --source "${{ steps.generate.outputs.dir }}" --redact --exit-code 1 >/tmp/gitleaks.log 2>&1; then
+            portlog INFO "Secret scan passed: no credentials found in the generated project"
+          else
+            cat /tmp/gitleaks.log
+            echo "::error::Secret scan found potential credentials in the generated project"
+            exit 1
+          fi
+
+      - name: Create repository and push
+        id: repo
+        env:
+          GH_TOKEN: ${{ secrets.ORG_ADMIN_TOKEN }}
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=create repository" >> "$GITHUB_ENV"
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+          FULL="${ORG_NAME}/${SERVICE_NAME}"
+
+          if gh repo view "$FULL" >/dev/null 2>&1; then
+            echo "::error::Repository ${FULL} already exists. Choose a different service name."
+            exit 1
+          fi
+
+          portlog INFO "Creating private repository ${FULL}"
+          gh repo create "$FULL" --private \
+            --description "Python API service from ${TEMPLATE_NAME} ${TEMPLATE_VERSION#v} (team: ${TEAM})"
+          gh repo edit "$FULL" --add-topic "$TEMPLATE_NAME" --add-topic port-scaffolded
+
+          REPO_URL="https://github.com/${FULL}"
+          echo "REPO_URL=${REPO_URL}" >> "$GITHUB_ENV"
+
+          cd "${{ steps.generate.outputs.dir }}"
+          gh auth setup-git
+          git init -q -b main
+          git config user.name "port-scaffold"
+          git config user.email "port-scaffold@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Initial commit from ${TEMPLATE_NAME} ${TEMPLATE_VERSION#v}"
+          git remote add origin "${REPO_URL}.git"
+          git push -q -u origin main
+
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "repo_url=${REPO_URL}" >> "$GITHUB_OUTPUT"
+          portlog INFO "Pushed initial commit to ${REPO_URL}"
+
+      - name: Wait for the initial CI run
+        id: ci
+        env:
+          GH_TOKEN: ${{ secrets.ORG_ADMIN_TOKEN }}
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=initial CI validation" >> "$GITHUB_ENV"
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+          FULL="${ORG_NAME}/${SERVICE_NAME}"
+          SHA="${{ steps.repo.outputs.sha }}"
+
+          RUN_ID=""
+          for _ in $(seq 1 40); do
+            RUN_ID=$(gh run list --repo "$FULL" --workflow ci.yml --commit "$SHA" \
+              --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
+            [ -n "$RUN_ID" ] && break
+            sleep 5
+          done
+          [ -n "$RUN_ID" ] || { echo "::error::The initial CI run did not start within 200 seconds"; exit 1; }
+
+          CI_URL=$(gh run view "$RUN_ID" --repo "$FULL" --json url --jq .url)
+          echo "CI_RUN_URL=${CI_URL}" >> "$GITHUB_ENV"
+          portlog INFO "Initial CI started: ${CI_URL}"
+
+          gh run watch "$RUN_ID" --repo "$FULL" --interval 10 >/dev/null 2>&1 || true
+          CONCLUSION=$(gh run view "$RUN_ID" --repo "$FULL" --json conclusion --jq '.conclusion // "unknown"')
+          echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
+          echo "ci_status=${CONCLUSION}" >> "$GITHUB_OUTPUT"
+
+          if [ "$CONCLUSION" != "success" ]; then
+            portlog ERROR "Initial CI finished with conclusion: ${CONCLUSION}. See ${CI_URL}"
+            echo "::error::Initial CI finished with conclusion '${CONCLUSION}'"
+            exit 1
+          fi
+          portlog INFO "Initial CI passed"
+
+      - name: Report success to Port
+        env:
+          PORT_TOKEN: ${{ steps.port.outputs.token }}
+        run: |
+          set -euo pipefail
+          source /tmp/portlog.sh
+          export PORT_TOKEN NODE_RUN_ID PORT_API_BASE
+          REPO_URL="${{ steps.repo.outputs.repo_url }}"
+          CI_URL="${{ steps.ci.outputs.ci_url }}"
+          NODE_BODY=$(jq -n \
+            --arg repoName "$SERVICE_NAME" \
+            --arg repoUrl "$REPO_URL" \
+            --arg defaultBranch "main" \
+            --arg ciStatus "${{ steps.ci.outputs.ci_status }}" \
+            --arg ciRunUrl "$CI_URL" \
+            --arg templateName "$TEMPLATE_NAME" \
+            --arg templateVersion "${TEMPLATE_VERSION#v}" \
+            --argjson hasReadme "${{ steps.structure.outputs.has_readme }}" \
+            --argjson hasGitignore "${{ steps.structure.outputs.has_gitignore }}" \
+            --argjson hasPrTemplate "${{ steps.structure.outputs.has_pr_template }}" \
+            --argjson hasCodeowners "${{ steps.structure.outputs.has_codeowners }}" \
+            '{status:"COMPLETED",result:"SUCCESS",output:{repoName:$repoName,repoUrl:$repoUrl,defaultBranch:$defaultBranch,ciStatus:$ciStatus,ciRunUrl:$ciRunUrl,templateName:$templateName,templateVersion:$templateVersion,hasReadme:$hasReadme,hasGitignore:$hasGitignore,hasPrTemplate:$hasPrTemplate,hasCodeowners:$hasCodeowners},links:[$repoUrl,$ciRunUrl]}')
+          HTTP=$(curl -sS -o /tmp/port-success-patch.txt -w '%{http_code}' -X PATCH \
+            "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}" \
+            -H "Authorization: Bearer ${PORT_TOKEN}" -H 'Content-Type: application/json' -d "$NODE_BODY")
+          [[ "$HTTP" == "200" || "$HTTP" == "204" ]] || { echo "::error::Port node run PATCH HTTP $HTTP"; cat /tmp/port-success-patch.txt; exit 1; }
+          portlog INFO "Service ${SERVICE_NAME} is ready: ${REPO_URL}"
+
+      - name: Report failure to Port
+        if: failure() && inputs.node_run_id != ''
+        env:
+          PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+        run: |
+          set -u
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          STAGE="${STAGE:-unknown}"
+          case "$STAGE" in
+            "validate inputs")                 SUMMARY="One of the selected options is not valid. Check the service name, team and Python version." ;;
+            "generate project from boilerplate") SUMMARY="The approved boilerplate could not be generated. The platform team has the technical details." ;;
+            "check standard project structure") SUMMARY="The boilerplate output is missing a required item (for example README, CODEOWNERS or CI). The platform team has been given the details." ;;
+            "secret scan")                     SUMMARY="The generated project failed the secret scan, so no repository was created. The platform team has the details." ;;
+            "create repository")               SUMMARY="The repository could not be created. A repository with this name may already exist, so try a different service name." ;;
+            "initial CI validation")           SUMMARY="The repository ${REPO_URL:-} was created, but its initial CI run did not pass. See ${CI_RUN_URL:-the GitHub run} for details." ;;
+            *)                                 SUMMARY="Something went wrong while creating your service (stage: ${STAGE})." ;;
+          esac
+          AUTH_HTTP=$(curl -sS -o /tmp/port-auth-fail.json -w '%{http_code}' -X POST \
+            "${PORT_API_BASE}/v1/auth/access_token" \
+            -H 'Content-Type: application/json' \
+            -d "$(jq -n --arg i "$PORT_CLIENT_ID" --arg s "$PORT_CLIENT_SECRET" '{clientId:$i,clientSecret:$s}')" || true)
+          [ "${AUTH_HTTP:-}" = "200" ] || exit 0
+          TOKEN=$(jq -r '.accessToken' /tmp/port-auth-fail.json)
+          curl -sS -X POST "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+            -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+            -d "$(jq -n --arg s "$SUMMARY" --arg st "$STAGE" --arg u "$RUN_URL" '{logs:[{level:"ERROR",message:($s + " (failed stage: " + $st + ". GitHub run: " + $u + ")")}]}')" || true
+          LINKS=$(jq -nc --arg a "$RUN_URL" --arg b "${REPO_URL:-}" --arg c "${CI_RUN_URL:-}" '[$a,$b,$c] | map(select(length > 0))')
+          curl -sS -X PATCH "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}" \
+            -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+            -d "$(jq -n --argjson links "$LINKS" '{status:"COMPLETED",result:"FAILED",links:$links}')" || true
