@@ -1,8 +1,11 @@
+# Idempotency: request_id = Port workflow run ID (ClientToken + tag PortRequestId).
+# Demo partial failure: repo variable DEMO_FAIL_AFTER_LAUNCH=true (see DEMO_PROVISION_FAIL.md).
 name: Create EC2 Instance
 
 on:
   workflow_dispatch:
     inputs:
+      request_id:         { description: 'Port provisioning request id (wfr_*)', required: true, type: string }
       instance_name:      { description: 'Instance name',  required: true,  type: string }
       instance_type:      { description: 'Instance type',  required: true,  type: string }
       ami_id:             { description: 'AMI ID',         required: true,  type: string }
@@ -23,8 +26,8 @@ jobs:
   create-ec2-instance:
     runs-on: ubuntu-latest
     env:
-      # EU: https://api.port.io — US: https://api.us.port.io (optional repo variable PORT_API_BASE)
       PORT_API_BASE: ${{ vars.PORT_API_BASE || 'https://api.port.io' }}
+      REQUEST_ID: ${{ inputs.request_id }}
       INSTANCE_NAME: ${{ inputs.instance_name }}
       INSTANCE_TYPE: ${{ inputs.instance_type }}
       AMI_ID: ${{ inputs.ami_id }}
@@ -37,21 +40,21 @@ jobs:
       SUBNET_ID: ${{ inputs.subnet_id }}
       SECURITY_GROUP_IDS: ${{ inputs.security_group_ids }}
       KEY_NAME: ${{ inputs.key_name }}
+      DEMO_FAIL_AFTER_LAUNCH: ${{ vars.DEMO_FAIL_AFTER_LAUNCH || 'false' }}
     steps:
       - name: Validate inputs
         run: |
           set -euo pipefail
+          [[ "$REQUEST_ID" =~ ^wfr_[A-Za-z0-9]+$ ]] || { echo "Invalid request_id"; exit 1; }
           [[ "$INSTANCE_NAME" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || { echo "Invalid instance name"; exit 1; }
           [[ "$AMI_ID" =~ ^ami-[0-9a-f]{8,17}$ ]]          || { echo "Invalid AMI id"; exit 1; }
           [[ "$INSTANCE_TYPE" =~ ^t3\.(micro|small|medium)$ ]] || { echo "Instance type not permitted"; exit 1; }
-          # Port team titles (e.g. "Backend Team") — use grep; bash [[ =~ ]] char classes are brittle
           [ "${#OWNER}" -ge 1 ] && [ "${#OWNER}" -le 64 ] || { echo "Invalid owner"; exit 1; }
           printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_ -]*$' || { echo "Invalid owner"; exit 1; }
           [[ "$REQUESTER" =~ ^[A-Za-z0-9_.@+-]+$ ]]        || { echo "Invalid requester"; exit 1; }
-          # Port enums include "Testing"
           [[ "$ENVIRONMENT" =~ ^[A-Za-z]+$ ]]              || { echo "Invalid environment"; exit 1; }
 
-      - name: Get Port token and log helper
+      - name: Get Port token and helpers
         id: port
         env:
           PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
@@ -59,27 +62,44 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${PORT_CLIENT_ID}" ] || [ -z "${PORT_CLIENT_SECRET}" ]; then
-            echo "::error::PORT_CLIENT_ID / PORT_CLIENT_SECRET are empty — set org credentials from Port → Credentials → Organization"
+            echo "::error::PORT_CLIENT_ID / PORT_CLIENT_SECRET are empty"
             exit 1
           fi
           AUTH_BODY=$(jq -n --arg i "$PORT_CLIENT_ID" --arg s "$PORT_CLIENT_SECRET" '{clientId:$i,clientSecret:$s}')
           AUTH_HTTP=$(curl -sS -o /tmp/port-auth.json -w '%{http_code}' -X POST \
             "${PORT_API_BASE}/v1/auth/access_token" \
             -H 'Content-Type: application/json' -d "$AUTH_BODY")
-          if [ "$AUTH_HTTP" != "200" ]; then
-            echo "::error::Port auth HTTP ${AUTH_HTTP} at ${PORT_API_BASE} — fix Deployments secrets (Osaka org CLIENT_ID/SECRET) or set PORT_API_BASE repo variable"
-            cat /tmp/port-auth.json || true
-            exit 1
-          fi
+          [ "$AUTH_HTTP" = "200" ] || { echo "::error::Port auth HTTP $AUTH_HTTP"; cat /tmp/port-auth.json; exit 1; }
           TOKEN=$(jq -er '.accessToken' /tmp/port-auth.json)
           echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-          cat > /tmp/portlog.sh <<EOF
-          # usage: portlog LEVEL "message"   (needs PORT_TOKEN and NODE_RUN_ID in env)
+          cat > /tmp/portlog.sh <<'EOF'
           portlog() {
-            curl -sf -X POST "${PORT_API_BASE}/v1/workflows/nodes/runs/\${NODE_RUN_ID}/logs" \
-              -H "Authorization: Bearer \${PORT_TOKEN}" -H 'Content-Type: application/json' \
-              -d "\$(jq -n --arg l "\$1" --arg m "\$2" '{logs:[{level:\$l,message:\$m}]}')" >/dev/null || true
+            curl -sf -X POST "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+              -H "Authorization: Bearer ${PORT_TOKEN}" -H 'Content-Type: application/json' \
+              -d "$(jq -n --arg l "$1" --arg m "$2" '{logs:[{level:$l,message:$m}]}')" >/dev/null || true
+          }
+          EOF
+          cat > /tmp/port-request.sh <<'EOF'
+          port_request_upsert() {
+            local body="$1"
+            curl -sf -X POST "${PORT_API_BASE}/v1/blueprints/provisioningRequest/entities?upsert=true&merge=true" \
+              -H "Authorization: Bearer ${PORT_TOKEN}" \
+              -H 'Content-Type: application/json' \
+              -d "$body" >/dev/null || return 1
+          }
+          port_request_append_resource() {
+            local type="$1" id="$2" region="$3"
+            curl -sf "${PORT_API_BASE}/v1/blueprints/provisioningRequest/entities/${REQUEST_ID}" \
+              -H "Authorization: Bearer ${PORT_TOKEN}" > /tmp/pr-entity.json || echo '{"entity":{"properties":{}}}' > /tmp/pr-entity.json
+            local existing
+            existing=$(jq -c '.entity.properties.createdResources // []' /tmp/pr-entity.json)
+            local merged
+            merged=$(jq -nc --argjson ex "$existing" --arg t "$type" --arg i "$id" --arg r "$region" \
+              '$ex + [{type:$t,id:$i,region:$r}]')
+            jq -n --arg id "$REQUEST_ID" --argjson cr "$merged" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{identifier:$id,properties:{status:"Provisioning",createdResources:$cr,lastUpdatedAt:$ts}}' \
+              | port_request_upsert
           }
           EOF
 
@@ -90,29 +110,60 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ inputs.region }}
 
-      - name: Launch instance
+      - name: Resolve or launch instance
         id: create
         env:
           PORT_TOKEN: ${{ steps.port.outputs.token }}
         run: |
           set -euo pipefail
           source /tmp/portlog.sh
-          portlog INFO "Launching $INSTANCE_TYPE in $AWS_REGION_INPUT (template $TEMPLATE_VERSION)"
+          source /tmp/port-request.sh
+          export PORT_TOKEN NODE_RUN_ID REQUEST_ID PORT_API_BASE
 
+          FOUND=$(aws ec2 describe-instances --region "$AWS_REGION_INPUT" \
+            --filters "Name=tag:PortRequestId,Values=${REQUEST_ID}" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].{Id:InstanceId,State:State.Name}' --output json)
+          COUNT=$(echo "$FOUND" | jq 'length')
+          if [ "$COUNT" -gt 0 ]; then
+            IID=$(echo "$FOUND" | jq -r '.[0].Id')
+            ST=$(echo "$FOUND" | jq -r '.[0].State')
+            echo "resumed=true" >> "$GITHUB_OUTPUT"
+            echo "instance_id=$IID" >> "$GITHUB_OUTPUT"
+            portlog INFO "Resuming existing instance $IID (state $ST) for request $REQUEST_ID"
+            exit 0
+          fi
+
+          TERM=$(aws ec2 describe-instances --region "$AWS_REGION_INPUT" \
+            --filters "Name=tag:PortRequestId,Values=${REQUEST_ID}" "Name=instance-state-name,Values=terminated,shutting-down" \
+            --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null || true)
+          if [ -n "$TERM" ] && [ "$TERM" != "None" ]; then
+            echo "::error::Instance for this request was terminated ($TERM). Submit a new provisioning request."
+            exit 1
+          fi
+
+          portlog INFO "Launching $INSTANCE_TYPE in $AWS_REGION_INPUT (request $REQUEST_ID)"
           args=(ec2 run-instances --count 1 --region "$AWS_REGION_INPUT"
                 --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE"
-                --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$INSTANCE_NAME},{Key=Owner,Value=$OWNER},{Key=Requester,Value=$REQUESTER},{Key=Environment,Value=$ENVIRONMENT},{Key=TemplateVersion,Value=$TEMPLATE_VERSION},{Key=ManagedBy,Value=port}]")
-
+                --client-token "$REQUEST_ID"
+                --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$INSTANCE_NAME},{Key=Owner,Value=$OWNER},{Key=Requester,Value=$REQUESTER},{Key=Environment,Value=$ENVIRONMENT},{Key=TemplateVersion,Value=$TEMPLATE_VERSION},{Key=ManagedBy,Value=port},{Key=PortRequestId,Value=$REQUEST_ID}]")
           if [ -n "$SUBNET_ID" ]; then args+=(--subnet-id "$SUBNET_ID"); fi
           if [ -n "$KEY_NAME" ]; then args+=(--key-name "$KEY_NAME"); fi
           if [ -n "$SECURITY_GROUP_IDS" ]; then
             read -r -a sgs <<< "$(echo "$SECURITY_GROUP_IDS" | tr -d '[]"' | tr ',' ' ')"
             args+=(--security-group-ids "${sgs[@]}")
           fi
+          RESULT=$(aws "${args[@]}") || exit $?
+          IID=$(echo "$RESULT" | jq -r '.Instances[0].InstanceId')
+          echo "resumed=false" >> "$GITHUB_OUTPUT"
+          echo "instance_id=$IID" >> "$GITHUB_OUTPUT"
+          port_request_append_resource "ec2Instance" "$IID" "$AWS_REGION_INPUT" || portlog WARN "Could not update provisioningRequest resources in Port"
+          portlog INFO "Instance $IID created for request $REQUEST_ID"
 
-          RESULT=$(aws "${args[@]}")
-          echo "instance_id=$(echo "$RESULT" | jq -r '.Instances[0].InstanceId')" >> "$GITHUB_OUTPUT"
-          portlog INFO "Instance created, waiting for running state"
+      - name: Demo fail after launch
+        if: env.DEMO_FAIL_AFTER_LAUNCH == 'true'
+        run: |
+          echo "::error::DEMO_FAIL_AFTER_LAUNCH is enabled — simulated failure after instance create (demo only)"
+          exit 1
 
       - name: Wait until running
         run: |
@@ -134,14 +185,23 @@ jobs:
             echo "state=$(echo "$D"      | jq -r '.State.Name')"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Report output to Port node run
+      - name: Report success to Port
         env:
           PORT_TOKEN: ${{ steps.port.outputs.token }}
         run: |
           set -euo pipefail
           source /tmp/portlog.sh
+          source /tmp/port-request.sh
+          export PORT_TOKEN NODE_RUN_ID REQUEST_ID PORT_API_BASE
           ID="${{ steps.create.outputs.instance_id }}"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           BODY=$(jq -n \
+            --arg id "$REQUEST_ID" \
+            --arg url "$RUN_URL" \
+            --arg inst "$ID" \
+            '{identifier:$id,properties:{status:"Succeeded",githubRun:$url,errorSummary:"",errorCategory:"",failedStep:"",technicalDetail:""},relations:{instance:$inst}}')
+          port_request_upsert "$BODY" || portlog WARN "Could not mark request Succeeded in Port"
+          NODE_BODY=$(jq -n \
             --arg instanceId "$ID" \
             --arg instanceType "$INSTANCE_TYPE" \
             --arg privateIp "${{ steps.describe.outputs.private_ip }}" \
@@ -152,55 +212,61 @@ jobs:
             --arg region "$AWS_REGION_INPUT" \
             --arg amiId "$AMI_ID" \
             --arg templateVersion "$TEMPLATE_VERSION" \
-            --arg runUrl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg runUrl "$RUN_URL" \
             --arg consoleUrl "https://$AWS_REGION_INPUT.console.aws.amazon.com/ec2/home?region=$AWS_REGION_INPUT#InstanceDetails:instanceId=$ID" \
             '{status:"COMPLETED",result:"SUCCESS",output:{instanceId:$instanceId,instanceType:$instanceType,privateIp:$privateIp,publicIp:$publicIp,availabilityZone:$availabilityZone,launchTime:$launchTime,state:$state,region:$region,amiId:$amiId,templateVersion:$templateVersion,runUrl:$runUrl,consoleUrl:$consoleUrl},links:[$consoleUrl]}')
           HTTP=$(curl -sS -o /tmp/port-success-patch.txt -w '%{http_code}' -X PATCH \
             "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}" \
-            -H "Authorization: Bearer ${PORT_TOKEN}" -H 'Content-Type: application/json' -d "$BODY")
-          echo "Port node run PATCH HTTP $HTTP"
-          cat /tmp/port-success-patch.txt || true
-          [[ "$HTTP" == "200" || "$HTTP" == "204" ]] || { echo "::error::Port node run not closed (HTTP $HTTP)"; exit 1; }
-          portlog INFO "Provisioned $ID. Output reported to Port."
+            -H "Authorization: Bearer ${PORT_TOKEN}" -H 'Content-Type: application/json' -d "$NODE_BODY")
+          [[ "$HTTP" == "200" || "$HTTP" == "204" ]] || { echo "::error::Port node run PATCH HTTP $HTTP"; exit 1; }
+          portlog INFO "Provisioned $ID for request $REQUEST_ID"
 
-      # Failures: close the Port *workflow node run* (wfnr_*), not the legacy action run (PATCH_RUN).
-      # reportWorkflowStatus also closes the node via Ocean/GitHub webhooks, but often after minutes.
-      - name: Report failure to Port node run
-        if: failure() && inputs.node_run_id != ''
+      - name: Report failure to Port
+        if: failure() && inputs.node_run_id != '' && inputs.request_id != ''
         env:
           PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
           PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
           NODE_RUN_ID: ${{ inputs.node_run_id }}
+          REQUEST_ID: ${{ inputs.request_id }}
         run: |
           set -u
           RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [ -z "${PORT_CLIENT_ID:-}" ] || [ -z "${PORT_CLIENT_SECRET:-}" ]; then
-            echo "Port secrets missing — relying on reportWorkflowStatus"
-            exit 0
+          FAILED_STEP="${GITHUB_STEP:-unknown}"
+          RAW_ERR=$(tail -n 30 "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "see GitHub run log")
+          CLASS="Unknown"
+          SUMMARY="Something went wrong while provisioning your server. Reference ${REQUEST_ID}."
+          if echo "$RAW_ERR" | grep -qiE 'UnauthorizedOperation|not authorized|AccessDenied'; then
+            CLASS="Permission"
+            SUMMARY="We could not finish because the automation lacks an AWS permission. The platform team has the technical details."
+          elif echo "$RAW_ERR" | grep -qiE 'InvalidAMIID|InvalidParameterValue|InvalidInstanceType'; then
+            CLASS="InvalidInput"
+            SUMMARY="One of the selected options is not valid for this environment."
+          elif echo "$RAW_ERR" | grep -qiE 'RequestLimitExceeded|InsufficientInstanceCapacity|ServiceUnavailable'; then
+            CLASS="ServiceUnavailable"
+            SUMMARY="A cloud service was temporarily unavailable. Support can retry this request."
           fi
+          TECH=$(echo "$RAW_ERR" | head -c 2000)
           AUTH_HTTP=$(curl -sS -o /tmp/port-auth-fail.json -w '%{http_code}' -X POST \
             "${PORT_API_BASE}/v1/auth/access_token" \
             -H 'Content-Type: application/json' \
-            -d "$(jq -n --arg i "$PORT_CLIENT_ID" --arg s "$PORT_CLIENT_SECRET" '{clientId:$i,clientSecret:$s}')")
-          if [ "$AUTH_HTTP" != "200" ]; then
-            echo "Port auth HTTP ${AUTH_HTTP} at ${PORT_API_BASE} — cannot PATCH node run"
-            cat /tmp/port-auth-fail.json || true
-            exit 0
-          fi
+            -d "$(jq -n --arg i "$PORT_CLIENT_ID" --arg s "$PORT_CLIENT_SECRET" '{clientId:$i,clientSecret:$s}')" || true)
+          [ "${AUTH_HTTP:-}" = "200" ] || exit 0
           TOKEN=$(jq -r '.accessToken' /tmp/port-auth-fail.json)
-          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
-            echo "Port auth response missing accessToken"
-            exit 0
-          fi
+          REG="${AWS_REGION_INPUT:-eu-west-1}"
+          RESOURCES=$(aws ec2 describe-instances --region "$REG" \
+            --filters "Name=tag:PortRequestId,Values=${REQUEST_ID}" \
+            --query 'Reservations[].Instances[].[InstanceId,Placement.AvailabilityZone]' --output json 2>/dev/null || echo '[]')
+          CR=$(echo "$RESOURCES" | jq -c --arg REG "$REG" 'map({type:"ec2Instance", id:.[0], region:$REG})')
+          COUNT=$(echo "$CR" | jq 'length')
+          STATUS="Failed"
+          [ "$COUNT" -gt 0 ] && STATUS="Partial"
+          REQ_BODY=$(jq -n --arg id "$REQUEST_ID" --arg st "$STATUS" --arg cat "$CLASS" --arg sum "$SUMMARY" --arg tech "$TECH" --arg step "$FAILED_STEP" --arg url "$RUN_URL" --argjson cr "$CR" \
+            '{identifier:$id,properties:{status:$st,errorCategory:$cat,errorSummary:$sum,technicalDetail:$tech,failedStep:$step,githubRun:$url,createdResources:$cr}}')
+          curl -sf -X POST "${PORT_API_BASE}/v1/blueprints/provisioningRequest/entities?upsert=true&merge=true" \
+            -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -d "$REQ_BODY" || true
           curl -sS -X POST "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
             -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-            -d "$(jq -n --arg url "$RUN_URL" '{logs:[{level:"ERROR",message:("GitHub workflow failed — " + $url)}]}')" \
-            || echo "Port log POST failed (non-fatal)"
-          HTTP=$(curl -sS -o /tmp/port-patch-body.txt -w '%{http_code}' -X PATCH \
-            "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}" \
+            -d "$(jq -n --arg s "$SUMMARY" '{logs:[{level:"ERROR",message:$s}]}')" || true
+          curl -sS -X PATCH "${PORT_API_BASE}/v1/workflows/nodes/runs/${NODE_RUN_ID}" \
             -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-            -d "$(jq -n --arg url "$RUN_URL" '{status:"COMPLETED",result:"FAILED",links:[$url]}')")
-          echo "Port node run PATCH HTTP $HTTP"
-          cat /tmp/port-patch-body.txt || true
-          # Do not fail the job again if Port rejects while Ocean still owns the node (409/422).
-          [[ "$HTTP" == "200" || "$HTTP" == "204" ]] || echo "Port status will rely on reportWorkflowStatus"
+            -d "$(jq -n --arg url "$RUN_URL" '{status:"COMPLETED",result:"FAILED",links:[$url]}')" || true
